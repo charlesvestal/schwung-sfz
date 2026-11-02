@@ -125,7 +125,8 @@ Requires Docker + the cross-compiler image (built automatically on first run).
 
 ## License
 
-LGPL-3.0 (inherited from xsynth-core).
+LGPL-3.0 (see `LICENSE`; inherited from xsynth-core). `NOTICE` and `licenses/` list
+what is compiled in, and ship in the module tarball.
 
 ## AI Assistance Disclaimer
 

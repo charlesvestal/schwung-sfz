@@ -93,6 +93,14 @@ cat src/ui.js > dist/sfz/ui.js
 cat build/dsp.so > dist/sfz/dsp.so
 [ -f src/help.json ] && cat src/help.json > dist/sfz/help.json
 chmod +x dist/sfz/dsp.so
+# Licences travel with the binary: dsp.so statically links xsynth (LGPL-3.0)
+# and the Rust crates in licenses/THIRD_PARTY_RUST.txt. Unconditional on
+# purpose -- a release without them is non-compliant and looks identical.
+mkdir -p dist/sfz/licenses
+cat LICENSE > dist/sfz/LICENSE
+cat NOTICE > dist/sfz/NOTICE
+cat licenses/GPL-3.0.txt > dist/sfz/licenses/GPL-3.0.txt
+cat licenses/THIRD_PARTY_RUST.txt > dist/sfz/licenses/THIRD_PARTY_RUST.txt
 mkdir -p dist/sfz/instruments
 
 cd dist

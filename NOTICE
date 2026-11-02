@@ -1,0 +1,17 @@
+SFZ / Multisampler for Schwung
+==============================
+
+Copyright (c) 2025-2026 Charles Vestal.
+
+This module is licensed under the GNU Lesser General Public License v3.0
+(LICENSE), which incorporates the GNU General Public License v3.0
+(licenses/GPL-3.0.txt).
+
+dsp.so statically links xsynth (https://github.com/arduano/xsynth, LGPL-3.0),
+built from the fork at https://github.com/charlesvestal/xsynth (branch
+schwung-fork), plus the Rust crates listed in licenses/THIRD_PARTY_RUST.txt
+(MIT, Apache-2.0, MPL-2.0, Zlib, BSD and Unicode licences, all compatible with
+LGPL-3.0). Complete corresponding source for dsp.so, including the xsynth fork
+and the build scripts, is this repository and its submodules.
+
+Sample libraries are not part of this module and keep their own licences.

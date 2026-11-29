@@ -26,6 +26,7 @@
 #include <stdint.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <semaphore.h>
 
 #define MOVE_PLUGIN_API_VERSION_2 2
 #define MOVE_SAMPLE_RATE 44100
@@ -112,6 +113,15 @@ extern void          xshim_load_clear_status(XSynthHandle*);
 #define XSHIM_LOAD_CANCELLED 4
 
 static const host_api_v1_t *g_host = NULL;
+
+/* The host's log function, captured BY VALUE in move_plugin_init_v2.
+ * In a chain, `host` is the chain instance's own copy of host_api_v1_t
+ * (chain_instance_t::subplugin_host_api): it is freed with that chain,
+ * and every load overwrites g_host. So g_host dangles as soon as the
+ * chain that loaded us last is removed, while another slot may still be
+ * running an instance. The function itself belongs to the host and lives
+ * for the whole process. Log through this, never through g_host->log. */
+static void (*g_host_log)(const char *msg) = NULL;
 
 #define MAX_INSTRUMENTS 512
 #define MAX_PRESETS 1024
@@ -227,8 +237,18 @@ typedef struct {
  *
  * Replace with a fixed-size SPSC ring (256 slots × 256 bytes = 64 KiB),
  * drop-on-full so the audio thread never blocks waiting. A background
- * pthread (created lazily on first log) drains and calls g_host->log.
+ * pthread drains and calls the host's log function.
  * Single-producer (audio thread), single-consumer (drain thread).
+ *
+ * LIFETIME: the drain thread runs exactly while an instance exists. It
+ * is started by the first create_instance and STOPPED AND JOINED by the
+ * last destroy_instance. It used to be started lazily and detached, so
+ * it outlived every instance: after the chain host dlclose()d this
+ * library the thread was executing unmapped code, and before that it
+ * called g_host->log through the freed chain instance (schwung-sfz#5).
+ * The join is what makes the dlclose safe -- once it returns, no code
+ * of ours is running on any thread. Messages logged while no instance
+ * exists stay in the ring and are drained by the next thread.
  *
  * Ordering: producer atomic_store(write_pos, Release) after filling
  * the slot; consumer atomic_load(write_pos, Acquire) before reading.
@@ -242,8 +262,11 @@ static _Atomic uint64_t log_write_pos = 0;
 static _Atomic uint64_t log_read_pos  = 0;
 static _Atomic uint64_t log_dropped   = 0;
 static pthread_t    log_drain_thread;
-static int          log_drain_thread_started = 0;
+static int          log_drain_thread_started = 0;   /* under log_drain_start_mu */
+static int          log_live_instances = 0;         /* under log_drain_start_mu */
 static pthread_mutex_t log_drain_start_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int  log_drain_stop = 0;
+static sem_t        log_drain_wake;                 /* posted to stop the thread now */
 
 static void *log_drain_thread_fn(void *arg) {
     (void)arg;
@@ -255,14 +278,19 @@ static void *log_drain_thread_fn(void *arg) {
     sched_setaffinity(0, sizeof(mask), &mask);
 
     char tmp[LOG_MSG_LEN + 32];
-    for (;;) {
+    while (!atomic_load_explicit(&log_drain_stop, memory_order_acquire)) {
         uint64_t r = atomic_load_explicit(&log_read_pos, memory_order_relaxed);
         uint64_t w = atomic_load_explicit(&log_write_pos, memory_order_acquire);
         if (r == w) {
-            /* Empty ring. Sleep ~10 ms — far below human perception of
-             * log latency, far above any sane wake-up overhead. */
-            struct timespec ts = { 0, 10 * 1000 * 1000 };
-            nanosleep(&ts, NULL);
+            /* Empty ring. Wait ~10 ms — far below human perception of
+             * log latency, far above any sane wake-up overhead. A stop
+             * posts the semaphore, so the last destroy_instance's join
+             * does not sit out the rest of the interval. */
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 10 * 1000 * 1000;
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+            sem_timedwait(&log_drain_wake, &ts);
             continue;
         }
         /* Copy out, advance read pos. The producer may overwrite this
@@ -271,7 +299,7 @@ static void *log_drain_thread_fn(void *arg) {
         strncpy(tmp, log_ring[idx], LOG_MSG_LEN);
         tmp[LOG_MSG_LEN - 1] = 0;
         atomic_store_explicit(&log_read_pos, r + 1, memory_order_release);
-        if (g_host && g_host->log) g_host->log(tmp);
+        if (g_host_log) g_host_log(tmp);
 
         /* Periodically surface drop count so we know if the ring is
          * undersized for the current logging cadence. */
@@ -281,7 +309,7 @@ static void *log_drain_thread_fn(void *arg) {
             char dm[64];
             snprintf(dm, sizeof(dm), "[sfz] log: dropped %llu messages",
                      (unsigned long long)(drops - last_drops_reported));
-            if (g_host && g_host->log) g_host->log(dm);
+            if (g_host_log) g_host_log(dm);
             last_drops_reported = drops;
         }
     }
@@ -289,28 +317,7 @@ static void *log_drain_thread_fn(void *arg) {
 }
 
 static void plugin_log(const char *msg) {
-    if (!g_host || !g_host->log) return;
-
-    /* Lazy-start the drain thread on first log call. Mutex guards the
-     * one-shot start; never contended after the initial fire. */
-    if (!log_drain_thread_started) {
-        pthread_mutex_lock(&log_drain_start_mu);
-        if (!log_drain_thread_started) {
-            if (pthread_create(&log_drain_thread, NULL,
-                               log_drain_thread_fn, NULL) == 0) {
-                pthread_detach(log_drain_thread);
-                log_drain_thread_started = 1;
-            }
-        }
-        pthread_mutex_unlock(&log_drain_start_mu);
-        /* If creation failed, fall through to the sync path below. */
-        if (!log_drain_thread_started) {
-            char buf[LOG_MSG_LEN];
-            snprintf(buf, sizeof(buf), "[sfz] %s", msg);
-            g_host->log(buf);
-            return;
-        }
-    }
+    if (!g_host_log) return;
 
     /* Single producer (audio thread) — no need for CAS. */
     uint64_t w = atomic_load_explicit(&log_write_pos, memory_order_relaxed);
@@ -323,6 +330,39 @@ static void plugin_log(const char *msg) {
     size_t idx = (size_t)(w & LOG_RING_MASK);
     snprintf(log_ring[idx], LOG_MSG_LEN, "[sfz] %s", msg);
     atomic_store_explicit(&log_write_pos, w + 1, memory_order_release);
+}
+
+/* First instance in: start the drain thread. */
+static void log_instance_acquire(void) {
+    pthread_mutex_lock(&log_drain_start_mu);
+    if (log_live_instances++ == 0 && !log_drain_thread_started) {
+        atomic_store_explicit(&log_drain_stop, 0, memory_order_release);
+        if (sem_init(&log_drain_wake, 0, 0) == 0) {
+            if (pthread_create(&log_drain_thread, NULL,
+                               log_drain_thread_fn, NULL) == 0)
+                log_drain_thread_started = 1;
+            else
+                sem_destroy(&log_drain_wake);
+        }
+    }
+    pthread_mutex_unlock(&log_drain_start_mu);
+}
+
+/* Last instance out: stop the drain thread and WAIT for it, so that no
+ * code of ours is running when the host dlclose()s the library. The
+ * thread is either in sem_timedwait (woken at once by the post) or in a
+ * single host log call, so the join is bounded by one log write. */
+static void log_instance_release(void) {
+    pthread_mutex_lock(&log_drain_start_mu);
+    if (log_live_instances > 0 && --log_live_instances == 0 &&
+        log_drain_thread_started) {
+        atomic_store_explicit(&log_drain_stop, 1, memory_order_release);
+        sem_post(&log_drain_wake);
+        pthread_join(log_drain_thread, NULL);
+        sem_destroy(&log_drain_wake);
+        log_drain_thread_started = 0;
+    }
+    pthread_mutex_unlock(&log_drain_start_mu);
 }
 
 static int json_get_number(const char *json, const char *key, float *out) {
@@ -883,6 +923,7 @@ static void* v2_create_instance(const char *module_dir, const char *json_default
         xshim_set_reverb_wet(inst->synth, 0.0f);
     }
 
+    log_instance_acquire();
     plugin_log("Instance created");
     return inst;
 }
@@ -894,6 +935,7 @@ static void v2_destroy_instance(void *instance) {
     if (inst->synth) { xshim_destroy(inst->synth); inst->synth = NULL; }
     free(inst->render_buf);
     free(inst);
+    log_instance_release();
 }
 
 static void v2_on_midi(void *instance, const uint8_t *msg, int len, int source) {
@@ -1968,6 +2010,7 @@ static plugin_api_v2_t g_plugin_api_v2 = {
 
 plugin_api_v2_t* move_plugin_init_v2(const host_api_v1_t *host) {
     g_host = host;
+    g_host_log = host ? host->log : NULL;
     plugin_log("V2 API initialized (xsynth)");
     return &g_plugin_api_v2;
 }
